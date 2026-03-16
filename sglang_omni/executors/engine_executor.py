@@ -30,6 +30,8 @@ class EngineExecutor(Executor):
         self._request_builder = request_builder
         self._result_builder = result_builder or self._default_result_builder
         self._stream_builder = stream_builder or self._default_stream_builder
+        self._stream_queue: Any | None = None  # Set by compiler for stream-receiving stages
+        self._stream_fn: Callable | None = None  # Set by compiler for stream-sending stages
         self._done: asyncio.Queue[str] = asyncio.Queue()
         self._tasks: dict[str, asyncio.Task[StagePayload]] = {}
         self._payloads: dict[str, StagePayload] = {}
@@ -39,6 +41,18 @@ class EngineExecutor(Executor):
         request_id = payload.request_id
         if request_id in self._aborted:
             return
+
+        # Pre-fetch chunks from stream queue (async) before calling sync request_builder
+        if self._stream_queue is not None:
+            chunks = []
+            while True:
+                item = await self._stream_queue.get(request_id)
+                if item is None:  # EOS
+                    break
+                chunks.append(item)
+            payload.prefetched_chunks = chunks
+        else:
+            payload.prefetched_chunks = None
 
         self._payloads[request_id] = payload
         engine_input = self._request_builder(payload)
@@ -58,6 +72,15 @@ class EngineExecutor(Executor):
         if callable(stop):
             await stop()
 
+    def set_stream_fn(self, fn) -> None:
+        """Set the streaming output callback."""
+        self._stream_fn = fn
+
+    def set_feedback_mailbox(self, mailbox: Any) -> None:
+        """Attach a feedback mailbox to engines that support WAITING_FEEDBACK."""
+        if hasattr(self._engine, "_feedback_mailbox"):
+            self._engine._feedback_mailbox = mailbox
+
     async def get_result(self) -> StagePayload:
         while True:
             request_id = await self._done.get()
@@ -69,7 +92,11 @@ class EngineExecutor(Executor):
             if task is None:
                 continue
             self._payloads.pop(request_id, None)
-            return await task
+            try:
+                return await task
+            except Exception as e:
+                e.request_id = request_id
+                raise
 
     async def abort(self, request_id: str) -> None:
         self._aborted.add(request_id)
@@ -92,6 +119,7 @@ class EngineExecutor(Executor):
     async def _await_result(self, payload: StagePayload) -> StagePayload:
         request_id = payload.request_id
         result = await self._engine.get_result(request_id)
+
         output = self._result_builder(payload, result)
         if not isinstance(output, StagePayload):
             output = StagePayload(

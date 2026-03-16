@@ -85,9 +85,25 @@ class Scheduler:
         self._aborted_this_step.add(request_id)
         self._finish_request(request, status=SchedulerStatus.ABORTED)
 
+    def fail_request(self, request_id: str, error: Exception) -> None:
+        """Fail a request with an error, propagating it to any waiting caller."""
+        request = self.requests.get(request_id)
+        if request is None:
+            return
+        self._aborted_this_step.add(request_id)
+        self._finish_request(request, status=SchedulerStatus.ABORTED, error=error)
+
     def has_requests(self) -> bool:
         """Check if there are any requests to process."""
         return len(self.waiting) > 0 or len(self.running) > 0
+
+    def resume_request(self, request_id: str) -> None:
+        """Resume a WAITING_FEEDBACK request back to RUNNING."""
+        request = self.requests.get(request_id)
+        if request is None:
+            return
+        if request.status == SchedulerStatus.WAITING_FEEDBACK:
+            request.status = SchedulerStatus.RUNNING
 
     async def get_result(self, request_id: str) -> SchedulerRequest:
         """Wait for a request to complete."""
@@ -99,6 +115,8 @@ class Scheduler:
             # If already finished or aborted, resolve immediately.
             request = self.requests[request_id]
             if request.status in (SchedulerStatus.FINISHED, SchedulerStatus.ABORTED):
+                if request.error is not None:
+                    raise request.error
                 return request
 
             # Create future lazily, and recover from stale canceled futures.
@@ -146,7 +164,11 @@ class Scheduler:
         self._aborted_this_step.clear()
 
         waiting_reqs = [self.requests[req_id] for req_id in self.waiting]
-        running_reqs = [self.requests[req_id] for req_id in self.running]
+        running_reqs = [
+            self.requests[req_id]
+            for req_id in self.running
+            if self.requests[req_id].status != SchedulerStatus.WAITING_FEEDBACK
+        ]
 
         selected = self.batch_planner.select_requests(
             waiting_reqs,
@@ -217,13 +239,18 @@ class Scheduler:
         self,
         request: SchedulerRequest,
         status: SchedulerStatus = SchedulerStatus.FINISHED,
+        error: Exception | None = None,
     ) -> None:
         """Clean up finished request."""
-        was_running = request.status == SchedulerStatus.RUNNING
+        had_resources = request.status in (
+            SchedulerStatus.RUNNING,
+            SchedulerStatus.WAITING_FEEDBACK,
+        )
         request.status = status
+        request.error = error
         request.finish_time = time.time()
 
-        if was_running:
+        if had_resources:
             self.resource_manager.free(request)
 
         # Remove from queues
@@ -236,7 +263,10 @@ class Scheduler:
         if request.request_id in self._futures:
             future = self._futures[request.request_id]
             if not future.done():
-                future.set_result(request)
+                if error is not None:
+                    future.set_exception(error)
+                else:
+                    future.set_result(request)
 
         queue = self._stream_queues.pop(request.request_id, None)
         if queue is not None:
