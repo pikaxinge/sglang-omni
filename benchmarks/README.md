@@ -1,16 +1,29 @@
-# 📊 Benchmarks
+# Benchmarks
 
-## 💬 Benchmark Relay
+## benchmark_tts_speed.py
 
-This benchmark measures the latency and throughput of the various backends for relay. You can use the sample command below to benchmark all the backends. If you want to benchmark a specific backend, you can use the `--backend-type` argument (check `python benchmark_relay.py --help` for more details).
+Benchmark online serving latency and throughput for TTS models via the `/v1/audio/speech` HTTP API.
+
+Requires a running `sglang-omni` server. Supports two input modes:
+
+- **Voice cloning** with a seed-tts-eval `meta.lst` testset (`--testset`)
+- **Plain text** prompts (`--prompts`)
+
+Metrics reported: latency (mean/median/p95/p99), real-time factor (RTF), audio duration, and throughput (req/s).
 
 ```bash
-python benchmark_relay.py \
-    --backend-type all \
-    --start-size 16 \
-    --end-size 1024 \
-    --factor 2 \
-    --output-dir ./results
+# Launch the server
+sglang-omni serve --model-path fishaudio/s2-pro --port 8000
+
+# Benchmark with text prompts
+python -m benchmarks.benchmark_tts_speed \
+    --model fishaudio/s2-pro --port 8000 \
+    --prompts "Hello world" "How are you"
+
+# Benchmark with voice cloning testset
+python -m benchmarks.benchmark_tts_speed \
+    --model fishaudio/s2-pro --port 8000 \
+    --testset /path/to/meta.lst --max-samples 20
 ```
 
-You can check the benchmark results in the `results` directory.
+See `python -m benchmarks.benchmark_tts_speed --help` for all options (concurrency, request rate, warmup, etc.).
