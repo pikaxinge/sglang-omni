@@ -27,23 +27,33 @@ Dataset: seed-tts-eval
     Download from Google Drive:
 
         pip install gdown
-        gdown 1GlSjVfSHkW3-leKKBlfrjuuTGqQ_xaLP -O seed-tts-eval.zip
-        unzip seed-tts-eval.zip -d seed-tts-eval
+        gdown 1GlSjVfSHkW3-leKKBlfrjuuTGqQ_xaLP -O seed-tts-eval.tar
+        tar xf seed-tts-eval.tar
 
 Usage:
 
     # Launch a server first:
-    sgl-omni serve --model-path fishaudio/s2-pro --port 8000
+    uv pip install -v ".[s2pro]"
+
+    python -m sglang_omni.cli.cli serve \
+        --model-path fishaudio/s2-pro \
+        --config examples/configs/s2pro_tts.yaml \
+        --port 8000
 
     # Benchmark voice cloning (with ref audio, default):
+
+    Note that 20 samples shall take 120s+
+
     python -m benchmarks.benchmark_tts_speed \
         --model fishaudio/s2-pro --port 8000 \
-        --testset seed-tts-eval/en/meta.lst --max-samples 20
+        --testset seedtts_testset/en/meta.lst \
+        --max-samples 10
 
     # Benchmark plain TTS (without ref audio):
     python -m benchmarks.benchmark_tts_speed \
         --model fishaudio/s2-pro --port 8000 \
-        --testset seed-tts-eval/en/meta.lst --no-ref-audio
+        --testset seedtts_testset/en/meta.lst \
+         --no-ref-audio --max-samples 20
 """
 
 from __future__ import annotations
@@ -92,6 +102,10 @@ class RequestFuncOutput:
     latency: float = 0.0
     audio_duration_s: float = 0.0
     rtf: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    engine_time_s: float = 0.0
+    tok_per_s: float = 0.0
     error: str = ""
 
 
@@ -179,6 +193,17 @@ async def send_tts_request(
                     output.rtf = output.latency / output.audio_duration_s
                 else:
                     output.rtf = float("inf")
+                prompt_tok = response.headers.get("X-Prompt-Tokens")
+                comp_tok = response.headers.get("X-Completion-Tokens")
+                eng_time = response.headers.get("X-Engine-Time")
+                if prompt_tok is not None:
+                    output.prompt_tokens = int(prompt_tok)
+                if comp_tok is not None:
+                    output.completion_tokens = int(comp_tok)
+                if eng_time is not None:
+                    output.engine_time_s = float(eng_time)
+                if output.completion_tokens > 0 and output.engine_time_s > 0:
+                    output.tok_per_s = output.completion_tokens / output.engine_time_s
                 if save_audio_dir and audio_bytes:
                     path = os.path.join(save_audio_dir, f"{request.request_id}.wav")
                     with open(path, "wb") as f:
@@ -221,20 +246,43 @@ def calculate_metrics(outputs: list[RequestFuncOutput]) -> dict:
     latencies = [o.latency for o in successes]
     rtfs = [o.rtf for o in successes if o.rtf < float("inf")]
     audio_durs = [o.audio_duration_s for o in successes]
+    toks = [o.tok_per_s for o in successes if o.tok_per_s > 0]
+    gen_tokens = [o.completion_tokens for o in successes if o.completion_tokens > 0]
 
     total_wall = sum(latencies)
-    return {
+    total_tokens = sum(gen_tokens)
+    total_engine_time = sum(o.engine_time_s for o in successes if o.engine_time_s > 0)
+    agg_tok_per_s = (
+        total_tokens / total_engine_time
+        if total_engine_time > 0 and total_tokens > 0
+        else 0
+    )
+
+    result = {
         "completed_requests": len(successes),
         "failed_requests": len(outputs) - len(successes),
         "latency_mean_s": round(float(np.mean(latencies)), 3),
         "latency_median_s": round(float(np.median(latencies)), 3),
         "latency_p95_s": round(float(np.percentile(latencies, 95)), 3),
         "latency_p99_s": round(float(np.percentile(latencies, 99)), 3),
-        "audio_duration_mean_s": round(float(np.mean(audio_durs)), 3) if audio_durs else 0,
+        "audio_duration_mean_s": (
+            round(float(np.mean(audio_durs)), 3) if audio_durs else 0
+        ),
         "rtf_mean": round(float(np.mean(rtfs)), 4) if rtfs else None,
         "rtf_median": round(float(np.median(rtfs)), 4) if rtfs else None,
-        "throughput_qps": round(len(successes) / total_wall, 3) if total_wall > 0 else 0,
+        "throughput_qps": (
+            round(len(successes) / total_wall, 3) if total_wall > 0 else 0
+        ),
     }
+    if toks:
+        result["tok_per_s_mean"] = round(float(np.mean(toks)), 1)
+        result["tok_per_s_median"] = round(float(np.median(toks)), 1)
+    if agg_tok_per_s > 0:
+        result["tok_per_s_agg"] = round(agg_tok_per_s, 1)
+    if gen_tokens:
+        result["gen_tokens_mean"] = round(float(np.mean(gen_tokens)), 0)
+        result["gen_tokens_total"] = total_tokens
+    return result
 
 
 def print_summary(metrics: dict, args: argparse.Namespace) -> None:
@@ -255,6 +303,14 @@ def print_summary(metrics: dict, args: argparse.Namespace) -> None:
         print(f"  {'RTF median:':<30} {metrics['rtf_median']}")
     if metrics.get("audio_duration_mean_s"):
         print(f"  {'Audio duration mean (s):':<30} {metrics['audio_duration_mean_s']}")
+    if metrics.get("tok_per_s_mean") is not None:
+        print(f"  {'Tok/s (per-req mean):':<30} {metrics['tok_per_s_mean']}")
+        print(f"  {'Tok/s (per-req median):':<30} {metrics['tok_per_s_median']}")
+    if metrics.get("tok_per_s_agg") is not None:
+        print(f"  {'Tok/s (aggregate):':<30} {metrics['tok_per_s_agg']}")
+    if metrics.get("gen_tokens_mean") is not None:
+        print(f"  {'Gen tokens (mean):':<30} {metrics['gen_tokens_mean']:.0f}")
+        print(f"  {'Gen tokens (total):':<30} {metrics['gen_tokens_total']}")
     print(f"  {'Throughput (req/s):':<30} {metrics.get('throughput_qps', 'N/A')}")
     print(f"{'=' * w}")
 
@@ -313,7 +369,9 @@ async def benchmark(args: argparse.Namespace) -> None:
         args.max_concurrency,
     )
 
-    semaphore = asyncio.Semaphore(args.max_concurrency) if args.max_concurrency else None
+    semaphore = (
+        asyncio.Semaphore(args.max_concurrency) if args.max_concurrency else None
+    )
 
     async def _limited_request(
         req: RequestFuncInput,
@@ -374,6 +432,9 @@ def _save_results(
                 "latency_s": round(o.latency, 4),
                 "audio_duration_s": round(o.audio_duration_s, 4),
                 "rtf": round(o.rtf, 4) if o.rtf < float("inf") else None,
+                "prompt_tokens": o.prompt_tokens or None,
+                "completion_tokens": o.completion_tokens or None,
+                "tok_per_s": round(o.tok_per_s, 1) if o.tok_per_s > 0 else None,
                 "error": o.error or None,
             }
             for o in outputs
@@ -387,39 +448,67 @@ def _save_results(
     csv_path = os.path.join(args.output_dir, "results.csv")
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["id", "text", "latency_s", "audio_duration_s", "rtf", "success", "error"])
+        writer.writerow(
+            [
+                "id",
+                "text",
+                "latency_s",
+                "audio_duration_s",
+                "rtf",
+                "completion_tokens",
+                "tok_per_s",
+                "success",
+                "error",
+            ]
+        )
         for o in outputs:
-            writer.writerow([
-                o.request_id, o.text,
-                f"{o.latency:.4f}", f"{o.audio_duration_s:.4f}",
-                f"{o.rtf:.4f}" if o.rtf < float("inf") else "",
-                o.success, o.error or "",
-            ])
+            writer.writerow(
+                [
+                    o.request_id,
+                    o.text,
+                    f"{o.latency:.4f}",
+                    f"{o.audio_duration_s:.4f}",
+                    f"{o.rtf:.4f}" if o.rtf < float("inf") else "",
+                    o.completion_tokens or "",
+                    f"{o.tok_per_s:.1f}" if o.tok_per_s > 0 else "",
+                    o.success,
+                    o.error or "",
+                ]
+            )
     logger.info("CSV saved to %s", csv_path)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark online serving for TTS models.")
+    parser = argparse.ArgumentParser(
+        description="Benchmark online serving for TTS models."
+    )
     parser.add_argument(
-        "--base-url", type=str, default=None,
+        "--base-url",
+        type=str,
+        default=None,
         help="Base URL (e.g. http://localhost:8000). Overrides --host/--port.",
     )
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
-        "--model", type=str, default="default",
+        "--model",
+        type=str,
+        default="default",
         help="Model name for the API request.",
     )
     parser.add_argument(
-        "--testset", type=str, default="seed-tts-eval/en/meta.lst",
+        "--testset",
+        type=str,
+        default="seed-tts-eval/en/meta.lst",
         help="Path to seed-tts-eval meta.lst.",
     )
     parser.add_argument(
-        "--no-ref-audio", action="store_true",
+        "--no-ref-audio",
+        action="store_true",
         help="Skip ref audio/text from testset (TTS without voice cloning).",
     )
     parser.add_argument("--output-dir", type=str, default="results/tts_speed")
-    parser.add_argument("--max-samples", type=int, default=10)
+    parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--top-p", type=float, default=None)
@@ -427,14 +516,20 @@ def main():
     parser.add_argument("--repetition-penalty", type=float, default=None)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument(
-        "--max-concurrency", type=int, default=1,
+        "--max-concurrency",
+        type=int,
+        default=1,
         help="Maximum concurrent requests.",
     )
     parser.add_argument(
-        "--request-rate", type=float, default=float("inf"),
+        "--request-rate",
+        type=float,
+        default=float("inf"),
         help="Requests per second (inf = send all at once).",
     )
-    parser.add_argument("--save-audio", action="store_true", help="Save generated WAV files.")
+    parser.add_argument(
+        "--save-audio", action="store_true", help="Save generated WAV files."
+    )
     parser.add_argument("--disable-tqdm", action="store_true")
     args = parser.parse_args()
 
